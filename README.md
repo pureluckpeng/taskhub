@@ -35,7 +35,7 @@ Claude Code (tmux pane) / DSH (Web 会话) 完成一轮
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/<你的账号>/taskhub.git
+git clone https://github.com/pureluckpeng/taskhub.git
 cd taskhub
 
 # 2.（可选）把本机别名写入 shell 配置，方便全局调用
