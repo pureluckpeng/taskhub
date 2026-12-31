@@ -294,17 +294,74 @@ function escapeHtml(s) {
   return String(s ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
+function sanitizeHref(url) {
+  const trimmed = String(url ?? "").trim();
+  if (/^(?:https?:|mailto:|file:|#|\/)/i.test(trimmed)) return escapeHtml(trimmed);
+  return "#";
+}
+
+/**
+ * Render inline Markdown safely:
+ *   1. Extract inline code spans FIRST into placeholders so underscores,
+ *      asterisks, brackets, and HTML inside `code` are never touched.
+ *   2. Escape raw HTML in non-code text so `<T>`, `a < b`, etc. survive.
+ *   3. Protect backslash escapes (e.g. `\_`, `\*`, `\``) into placeholders.
+ *   4. Extract Markdown links `[label](url)` before emphasis so underscores
+ *      inside URLs are never turned into `<em>`.
+ *   5. Apply GFM/CommonMark-safe emphasis: `_` and `__` never trigger inside
+ *      word characters (so `snake_case`, `CODEMAKER_AIGW_APP_ID`, `__init__`,
+ *      `07_平台_基建` stay intact).
+ */
 function inlineMd(s) {
-  return s
-    .replace(/`([^`]+)`/g, (_, c) => `<code>${escapeHtml(c)}</code>`)
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
-    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-    .replace(/_([^_]+)_/g, "<em>$1</em>")
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>');
+  const tokens = [];
+  const stash = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\uE000T${idx}\uE001`;
+  };
+
+  // 1. Inline code spans (double-backtick first, then single-backtick)
+  let text = String(s ?? "")
+    .replace(/``([\s\S]+?)``/g, (_, c) => stash(`<code>${escapeHtml(c.trim())}</code>`))
+    .replace(/`([^`]+)`/g, (_, c) => stash(`<code>${escapeHtml(c)}</code>`));
+
+  // 2. Escape raw HTML in non-code prose
+  text = escapeHtml(text);
+
+  // 3. Backslash escapes for common Markdown punctuation
+  text = text.replace(/\\([\\`*_{}\[\]()#+\-.!|~])/g, (_, ch) => stash(ch));
+
+  // 4. Markdown links [label](url) — protect URL from emphasis passes
+  const applyEmphasis = (str) =>
+    str
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(?<![\p{L}\p{N}_])__([^\s_](?:[^_]*?[^\s_])?)__(?![\p{L}\p{N}_])/gu, (m, inner) =>
+        /^[A-Za-z][A-Za-z0-9]*$/.test(inner) ? m : `<strong>${inner}</strong>`,
+      )
+      .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+      .replace(/\*([^\s*](?:[^*]*?[^\s*])?)\*/g, "<em>$1</em>")
+      .replace(/(?<![\p{L}\p{N}_])_([^\s_](?:[^_]*?[^\s_])?)_(?![\p{L}\p{N}_])/gu, "<em>$1</em>");
+
+  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+    const renderedLabel = applyEmphasis(label);
+    return stash(`<a href="${sanitizeHref(url)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`);
+  });
+
+  // 5. Emphasis on remaining text
+  text = applyEmphasis(text);
+
+  // 6. Restore stashed placeholders (handle nested placeholders e.g. code inside link label)
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(/\uE000T(\d+)\uE001/g, (_, i) => tokens[Number(i)] ?? "");
+  } while (text !== prev);
+
+  return text;
 }
 
 function renderMarkdown(md) {
@@ -325,14 +382,34 @@ function renderMarkdown(md) {
     out.push(html);
   };
 
-  // Parse a GFM table header row into cells (strip leading/trailing pipes).
-  const splitRow = (line) =>
-    line
-      .trim()
-      .replace(/^\|/, "")
-      .replace(/\|$/, "")
-      .split("|")
-      .map((c) => c.trim());
+  // Parse a GFM table row into cells without splitting pipes inside inline code or escaped `\|`.
+  const splitRow = (line) => {
+    const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+    const cells = [];
+    let cur = "";
+    let inTick = false;
+    for (let idx = 0; idx < trimmed.length; idx++) {
+      const ch = trimmed[idx];
+      if (ch === "\\" && trimmed[idx + 1] === "|") {
+        cur += "|";
+        idx++;
+        continue;
+      }
+      if (ch === "`") {
+        inTick = !inTick;
+        cur += ch;
+        continue;
+      }
+      if (ch === "|" && !inTick) {
+        cells.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
 
   const isTableSep = (line) => /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(line);
 
@@ -378,8 +455,6 @@ function renderMarkdown(md) {
         bodyRows.push(splitRow(lines[j]));
         j++;
       }
-      // Left-align is determined by the separator row (not used for now; render
-      // uniform simple table). Build the HTML.
       let html = "<table><thead><tr>";
       for (const c of header) html += `<th>${inlineMd(c)}</th>`;
       html += "</tr></thead><tbody>";
@@ -412,8 +487,8 @@ function renderMarkdown(md) {
       continue;
     }
 
-    // Unordered list
-    const ul = line.match(/^[-*+]\s+(.*)$/);
+    // Unordered list (supports optional leading indentation)
+    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
     if (ul) {
       if (inList !== "ul") {
         closeList();
@@ -425,8 +500,8 @@ function renderMarkdown(md) {
       continue;
     }
 
-    // Ordered list
-    const ol = line.match(/^\d+[.)]\s+(.*)$/);
+    // Ordered list (supports optional leading indentation)
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
     if (ol) {
       if (inList !== "ol") {
         closeList();
@@ -472,12 +547,33 @@ const DIALOG_BROWSER = process.env.TASKHUB_BROWSER ?? "Safari";
  * When `readOnly` is true, there is no input box — just a "关闭" button; the
  * dialog shows the answer and tells the user to continue in the client itself.
  */
+const ACTIVATE_DELAY_MS = Number(process.env.TASKHUB_ACTIVATE_DELAY_MS ?? 150);
+
 function dialog({ title, message, defaultText = "", readOnly = false, readOnlyHint = "" }) {
   return new Promise((resolve) => {
     const id = randomUUID();
     const html = dialogHtml({ id, title, message, defaultText, readOnly, readOnlyHint });
     const file = join(tmpdir(), `taskhub-dialog-${id}.html`);
     writeFileSync(file, html, "utf8");
+
+    // Open in Safari and bring it frontmost. `open -a Safari <file>` can tab-behind
+    // when Safari already has a window, so nudge activation briefly after opening.
+    const opener = spawn("open", ["-a", DIALOG_BROWSER, file], { stdio: "ignore" });
+    opener.on("error", () => {
+      spawn("open", [file], { stdio: "ignore" });
+    });
+    const actTimer = setTimeout(() => {
+      const act = spawn("osascript", ["-e", `tell application "${DIALOG_BROWSER.replaceAll('"', '\\"')}" to activate`], { stdio: "ignore" });
+      act.unref();
+    }, ACTIVATE_DELAY_MS);
+    actTimer.unref?.();
+
+    // Read-only notices collect no reply — resolve immediately so watchers never
+    // stall for up to 10 minutes waiting for the user to click "关闭".
+    if (readOnly) {
+      resolve(null);
+      return;
+    }
 
     // Resolve guard: if the user never interacts, time out safely.
     const timer = setTimeout(() => {
@@ -486,18 +582,6 @@ function dialog({ title, message, defaultText = "", readOnly = false, readOnlyHi
     }, Number(process.env.TASKHUB_DIALOG_TIMEOUT_MS ?? 600000)); // 10 min
 
     pendingDialogs.set(id, { resolve, timer });
-
-    // Open in Safari and force it frontmost. `open -a Safari <file>` silently
-    // tabs-behind; do a deliberate two-phase: open, then (after a short delay
-    // for Safari to materialize the window) activate it so it lands on top.
-    const opener = spawn("open", ["-a", "Safari", file], { stdio: "ignore" });
-    opener.on("error", () => {
-      spawn("open", [file], { stdio: "ignore" });
-    });
-    setTimeout(() => {
-      const act = spawn("osascript", ["-e", 'tell application "Safari" to activate'], { stdio: "ignore" });
-      act.unref();
-    }, 800);
   });
 }
 
@@ -507,7 +591,7 @@ function dialogHtml({ id, title, message, defaultText, readOnly = false, readOnl
   // `readOnlyHint` lets each notice-only source explain why there's no auto-resume.
   const hint = readOnlyHint || "此来源不支持从外部自动续跑，请回到原客户端继续。";
   const inputAndButtons = readOnly
-    ? `<div style="margin-top:16px;padding:12px 14px;border-left:4px solid #f0ad4e;background:#fff8ee;border-radius:6px;font-size:14px;color:#7a5b1e;">${escapeHtml(hint)}</div>
+    ? `<div class="hint">${escapeHtml(hint)}</div>
   <div class="buttons">
     <button id="ok" class="primary">关闭</button>
   </div>`
@@ -520,14 +604,7 @@ function dialogHtml({ id, title, message, defaultText, readOnly = false, readOnl
 
   const script = readOnly
     ? `<script>
-  const id = ${JSON.stringify(id)};
-  document.getElementById("ok").onclick = () => {
-    fetch("http://127.0.0.1:${PORT}/reply?id=" + encodeURIComponent(id), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text: "" })
-    }).catch(() => {}).finally(() => window.close());
-  };
+  document.getElementById("ok").onclick = () => { window.close(); };
 </script>`
     : `<script>
   const id = ${JSON.stringify(id)};
@@ -555,7 +632,7 @@ function dialogHtml({ id, title, message, defaultText, readOnly = false, readOnl
 <title>${escapeHtml(title)}</title>
 <style>
   :root { color-scheme: light dark; }
-  body { font-family: -apple-system, "PingFang SC", "Segoe UI", sans-serif; margin: 0; padding: 0; background: transparent; }
+  body { font-family: -apple-system, "PingFang SC", "Segoe UI", sans-serif; margin: 0; padding: 0; background: #f6f8fa; color: #1f2328; }
   .card { max-width: 720px; margin: 40px auto; background: #fff; border: 1px solid #e2e2e2; border-radius: 12px; box-shadow: 0 8px 40px rgba(0,0,0,.12); padding: 28px 32px; }
   h1,h2,h3,h4,h5,h6 { margin: .6em 0 .3em; line-height: 1.3; }
   code { background: #f1f1f1; padding: .1em .35em; border-radius: 4px; font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
@@ -568,13 +645,28 @@ function dialogHtml({ id, title, message, defaultText, readOnly = false, readOnl
   tr:nth-child(even) td { background: #fafbfc; }
   a { color: #0969da; }
   hr { border: none; border-top: 1px solid #e2e2e2; margin: 1em 0; }
-  .content { max-height: 52vh; overflow: auto; margin-bottom: 20px; }
+  .content { max-height: 52vh; overflow: auto; margin-bottom: 20px; line-height: 1.55; }
+  .hint { margin-top: 16px; padding: 12px 14px; border-left: 4px solid #f0ad4e; background: #fff8ee; border-radius: 6px; font-size: 14px; color: #7a5b1e; }
   label { display: block; font-weight: 600; margin-bottom: 6px; }
-  textarea { width: 100%; box-sizing: border-box; min-height: 72px; font-family: inherit; font-size: 14px; padding: 10px; border: 1px solid #ccc; border-radius: 8px; resize: vertical; }
+  textarea { width: 100%; box-sizing: border-box; min-height: 72px; font-family: inherit; font-size: 14px; padding: 10px; border: 1px solid #ccc; border-radius: 8px; resize: vertical; background: #fff; color: inherit; }
   .buttons { margin-top: 14px; display: flex; gap: 10px; justify-content: flex-end; }
-  button { padding: 8px 18px; border-radius: 8px; border: 1px solid #ccc; background: #f6f8fa; font-size: 14px; cursor: pointer; }
+  button { padding: 8px 18px; border-radius: 8px; border: 1px solid #ccc; background: #f6f8fa; color: inherit; font-size: 14px; cursor: pointer; }
   button.primary { background: #0969da; color: #fff; border-color: #0969da; }
   button:hover { filter: brightness(.96); }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0d1117; color: #e6edf3; }
+    .card { background: #161b22; border-color: #30363d; box-shadow: 0 8px 40px rgba(0,0,0,.45); }
+    code { background: #21262d; color: #e6edf3; }
+    blockquote { border-left-color: #484f58; color: #8b949e; }
+    th, td { border-color: #30363d; }
+    th { background: #21262d; }
+    tr:nth-child(even) td { background: #1c2128; }
+    a { color: #58a6ff; }
+    hr { border-top-color: #30363d; }
+    .hint { background: #2b2210; color: #f2cc60; border-left-color: #d29922; }
+    textarea { background: #0d1117; border-color: #30363d; }
+    button { background: #21262d; border-color: #30363d; }
+  }
 </style>
 </head>
 <body>
@@ -609,24 +701,51 @@ function notify(title, message) {
  *  endpoint is gone). It needs a `throughSeq` cursor, which the session list
  *  exposes as `projections.asOfSeq`; pass the one captured at the moment the
  *  turn finished, or let this fall back to a fresh list read. */
+async function fetchDshSessionProjections(sessionId) {
+  try {
+    const { status, data } = await dshRpcCall(DSH_URL, "session/projections", {
+      request: { sessionId },
+    }, 5000);
+    if (status === 401 || status === 403) {
+      dshForgetSecret();
+      return null;
+    }
+    if (data?.result?.ok !== true) return null;
+    return data.result.value ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchDshLastAnswer(sessionId, throughSeq, maxChars = 2400) {
   try {
     let seq = throughSeq;
+    let proj = null;
+    if (!Number.isFinite(seq)) {
+      proj = await fetchDshSessionProjections(sessionId);
+      seq = proj?.asOfSeq;
+    }
     if (!Number.isFinite(seq)) {
       const listed = await dshSessionList();
       seq = listed?.find((it) => it.sessionId === sessionId)?.throughSeq;
     }
     if (!Number.isFinite(seq)) return null;
-    const { status, data } = await dshRpcCall(DSH_URL, "session/page", {
+
+    const req = {
       request: {
         address: { kind: "session", sessionId },
         throughSeq: seq,
-        maxMessages: 20,
+        maxMessages: 60,
       },
-    });
+    };
+    // Prefer `session/events`; fall back to deprecated `session/page` on older DSH.
+    let { status, data } = await dshRpcCall(DSH_URL, "session/events", req, 8000);
+    if (status === 404 || (status === 200 && data?.result?.ok === false)) {
+      ({ status, data } = await dshRpcCall(DSH_URL, "session/page", req, 8000));
+    }
     if (status === 401 || status === 403) {
       dshForgetSecret();
-      console.error("[hub][dsh] session/page unauthorized: could not mint a browser-session cookie");
+      console.error("[hub][dsh] session/events unauthorized: could not mint a browser-session cookie");
       return null;
     }
     const records = data?.result?.value?.records ?? [];
@@ -646,6 +765,20 @@ async function fetchDshLastAnswer(sessionId, throughSeq, maxChars = 2400) {
       let joined = texts.join("\n").trim();
       if (joined.length > maxChars) joined = joined.slice(0, maxChars) + "\n…(已截断)";
       return joined;
+    }
+    // Fallback: check turnOutline in session projections for tool-heavy turns
+    // whose final assistant text was older than maxMessages.
+    proj = proj ?? (await fetchDshSessionProjections(sessionId));
+    const outline = proj?.values?.turnOutline;
+    if (Array.isArray(outline)) {
+      for (let i = outline.length - 1; i >= 0; i--) {
+        const resp = outline[i]?.response;
+        if (typeof resp === "string" && resp.trim() !== "") {
+          let joined = resp.trim();
+          if (joined.length > maxChars) joined = joined.slice(0, maxChars) + "\n…(已截断)";
+          return joined;
+        }
+      }
     }
     return null; // no assistant message found
   } catch (e) {
@@ -1111,13 +1244,21 @@ async function startClawhiveWatcher() {
 // ---------------------------------------------------------------------------
 
 const WATCH_DSH = process.env.TASKHUB_WATCH_DSH !== "0"; // default on
-const DSH_POLL_MS = Number(process.env.TASKHUB_DSH_POLL_MS ?? 1500);
-// 连续多少轮「一台 running 都没有」之后，去别的 DSH 实例找活会话（20 × 1.5s ≈ 30s）。
-const BLIND_REDETECT_POLLS = Number(process.env.TASKHUB_REDETECT_BLIND_POLLS ?? 20);
+const DSH_STREAM_ENABLED = process.env.TASKHUB_DSH_STREAM !== "0"; // default on (WebSocket /api/remote.mux)
+const DSH_POLL_MS = Number(process.env.TASKHUB_DSH_POLL_MS ?? 1000);
+// 连续多少轮「一台 running 都没有」之后，去别的 DSH 实例找活会话（30 × 1s ≈ 30s）。
+const BLIND_REDETECT_POLLS = Number(process.env.TASKHUB_REDETECT_BLIND_POLLS ?? 30);
 const watchedRunning = new Map(); // sessionId -> true while running
+const watchedSeq = new Map(); // sessionId -> latest known asOfSeq
+const watchedQuestions = new Map(); // sessionId -> userQuestions projection
 const notifiedChoices = new Set(); // `${sessionId}:${callId}` already shown
+const lastNotifiedTurn = new Map(); // sessionId -> { seq, at } dedup guard
 const legacyChoiceCache = new Map(); // sessionId -> { seq, pending }
 let bootstrapped = false;
+
+function ts() {
+  return new Date().toISOString();
+}
 
 /** Read the question batch out of an `ask_user_question` tool-call payload. */
 function parseAskArguments(argumentsValue) {
@@ -1206,13 +1347,13 @@ async function legacyPendingChoices(it) {
   if (cached && cached.seq === it.throughSeq) return cached.pending;
   let pending = [];
   try {
-    const { status, data } = await dshRpcCall(DSH_URL, "session/page", {
+    const { status, data } = await dshRpcCall(DSH_URL, "session/events", {
       request: {
         address: { kind: "session", sessionId: it.sessionId },
         throughSeq: it.throughSeq,
         maxMessages: 80,
       },
-    });
+    }, 8000);
     if (status === 401 || status === 403) {
       dshForgetSecret();
       console.error("[hub][dsh-watch] choice scan unauthorized");
@@ -1246,10 +1387,58 @@ function forgetSettledChoices(sessionId, pending) {
   }
 }
 
+/** Dispatch a choice popup asynchronously (never blocks the watcher loop/stream). */
+function dispatchDshChoice(sessionId, q) {
+  const key = choiceKey(sessionId, q.callId);
+  if (notifiedChoices.has(key)) return;
+  notifiedChoices.add(key);
+  console.log(`[${ts()}][hub][dsh-watch] session ${sessionId} waiting on a choice`);
+  handleReport({
+    source: "dsh",
+    title: "DeepSeek Harness 等你选择",
+    summary: formatChoiceSummary(q.questions),
+    sessionId,
+  })
+    .then((r) => console.log(`[${ts()}][hub][dsh-watch] choice result:`, JSON.stringify(r)))
+    .catch((e) => console.error(`[${ts()}][hub][dsh-watch] choice error:`, e));
+}
+
+/** Dispatch a turn-finished popup asynchronously with dedup (never blocks watcher). */
+function dispatchDshTurnFinished(sessionId, throughSeq) {
+  const now = Date.now();
+  const prev = lastNotifiedTurn.get(sessionId);
+  if (prev && ((Number.isFinite(throughSeq) && prev.seq === throughSeq) || now - prev.at < 1500)) {
+    return;
+  }
+  lastNotifiedTurn.set(sessionId, { seq: throughSeq, at: now });
+  const t0 = performance.now();
+  console.log(`[${ts()}][hub][dsh-watch] session ${sessionId} turn finished`);
+  (async () => {
+    try {
+      const answer = await fetchDshLastAnswer(sessionId, throughSeq);
+      const summary =
+        answer && answer !== "(无文本回答)"
+          ? `【Agent 回答】\n${answer}\n\n—— 本轮已停住，等你判断。弹窗只展示内容，不用在这里选择。`
+          : `会话已停住，等你判断。弹窗只展示这一状态，不用在这里选择。`;
+      const r = await handleReport({
+        source: "dsh",
+        title: "DeepSeek Harness 等你判断",
+        summary,
+        sessionId,
+      });
+      const elapsed = Math.round(performance.now() - t0);
+      console.log(`[${ts()}][hub][dsh-watch] resume result (${elapsed}ms):`, JSON.stringify(r));
+    } catch (e) {
+      console.error(`[${ts()}][hub][dsh-watch] resume error:`, e);
+    }
+  })();
+}
+
 /** Fetch the current session list (returns array of {sessionId, running, throughSeq, title}). */
 async function dshSessionList() {
   try {
-    const { status, data } = await dshRpcCall(DSH_URL, "session/list", { _request: {} });
+    // 2500+ sessions can be ~3MB JSON and take ~0.5-2s; give it 15s so it does not spuriously time out.
+    const { status, data } = await dshRpcCall(DSH_URL, "session/list", { _request: {} }, 15000);
     if (status === 401 || status === 403) {
       dshForgetSecret();
       console.error(`[hub][dsh-watch] session/list unauthorized: DSH requires a browser-session cookie and none could be minted — check ${join(DSH_HOME, ".credentials.yaml")} (record client-connection/browser-session)`);
@@ -1273,37 +1462,195 @@ async function dshSessionList() {
   }
 }
 
+/**
+ * Subscribe to DSH's real-time WebSocket stream carrier (`/api/remote.mux`)
+ * using two multiplexed logical streams:
+ *   - `$events`         → instant `api-session/status` ([sessionId, running])
+ *   - `session/control` → live `asOfSeq` & `userQuestions` projection updates
+ *
+ * Resolves to `"closed"` if the socket later drops (so the caller can reconnect
+ * or re-detect a new DSH port), or `"unsupported"` if the server rejects the
+ * stream protocol (so the caller falls back to polling).
+ */
+function watchDshViaStream(baseUrl) {
+  return new Promise((resolve) => {
+    if (typeof WebSocket !== "function") return resolve("unsupported");
+    const urlObj = new URL(baseUrl);
+    const authority = urlObj.host;
+    const cookie = dshCookieHeader(authority);
+    const wsProto = urlObj.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${wsProto}//${authority}/api/remote.mux`;
+
+    let settled = false;
+    let opened = false;
+    let readySeen = false;
+    const finish = (reason) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(connectTimer);
+      try { ws.close(); } catch {}
+      resolve(reason);
+    };
+
+    const headers = { origin: urlObj.origin };
+    if (cookie) headers.cookie = cookie;
+
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl, { headers });
+    } catch {
+      return resolve("unsupported");
+    }
+
+    const connectTimer = setTimeout(() => {
+      if (!readySeen) finish("connect-timeout");
+    }, 8000);
+
+    const evtsId = randomUUID();
+    const ctrlId = randomUUID();
+
+    ws.addEventListener("open", () => {
+      opened = true;
+      ws.send(JSON.stringify({ type: "open", streamId: evtsId, endpoint: "$events", payload: { args: {} } }));
+      ws.send(JSON.stringify({ type: "open", streamId: ctrlId, endpoint: "session/control", payload: { args: {} } }));
+      // Seed currently running sessions once so turns already in flight at connect time are tracked.
+      dshSessionList().then((items) => {
+        if (!items || settled) return;
+        let runningCount = 0;
+        for (const it of items) {
+          watchedRunning.set(it.sessionId, it.running);
+          if (Number.isFinite(it.throughSeq)) watchedSeq.set(it.sessionId, it.throughSeq);
+          if (it.userQuestions) watchedQuestions.set(it.sessionId, it.userQuestions);
+          if (it.running) runningCount++;
+          rememberChoices(it.sessionId, projectionChoices(it));
+        }
+        bootstrapped = true;
+        console.log(`[${ts()}][hub][dsh-watch] stream connected to ${baseUrl} (${items.length} sessions, ${runningCount} running, ${notifiedChoices.size} open choices)`);
+      });
+    });
+
+    ws.addEventListener("message", (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (msg.type === "error") {
+        console.error(`[${ts()}][hub][dsh-watch] stream error (${msg.streamId === evtsId ? "$events" : "session/control"}):`, JSON.stringify(msg.error));
+        finish(readySeen ? "closed" : "unsupported");
+        return;
+      }
+      if (msg.type !== "item") return;
+
+      if (msg.streamId === evtsId) {
+        const val = msg.value;
+        if (val?.type === "ready") {
+          readySeen = true;
+          clearTimeout(connectTimer);
+          return;
+        }
+        if (val?.type === "emit" && val.event === "api-session/status" && Array.isArray(val.args)) {
+          const [sessionId, running] = val.args;
+          if (!sessionId) return;
+          const wasRunning = watchedRunning.get(sessionId) === true;
+          watchedRunning.set(sessionId, running === true);
+          if (wasRunning && running === false && WATCH_DSH) {
+            const pending = projectionChoices({ userQuestions: watchedQuestions.get(sessionId) });
+            if (pending.length === 0) {
+              dispatchDshTurnFinished(sessionId, watchedSeq.get(sessionId));
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.streamId === ctrlId) {
+        const frame = msg.value;
+        if (frame?.type === "baseline") {
+          const projs = frame.value?.projections ?? {};
+          for (const [sid, p] of Object.entries(projs)) {
+            if (Number.isFinite(p?.asOfSeq)) watchedSeq.set(sid, p.asOfSeq);
+            if (p?.values?.userQuestions) {
+              watchedQuestions.set(sid, p.values.userQuestions);
+              rememberChoices(sid, projectionChoices({ userQuestions: p.values.userQuestions }));
+            }
+          }
+          return;
+        }
+        if (frame?.type === "projection" && frame.sessionId) {
+          const sid = frame.sessionId;
+          if (Number.isFinite(frame.seq)) watchedSeq.set(sid, frame.seq);
+          for (const ch of frame.changes ?? []) {
+            if (ch?.key === "userQuestions") {
+              watchedQuestions.set(sid, ch.val ?? null);
+              const pending = projectionChoices({ userQuestions: ch.val });
+              if (WATCH_DSH) {
+                for (const q of pending) dispatchDshChoice(sid, q);
+              }
+              forgetSettledChoices(sid, pending);
+            }
+          }
+        }
+      }
+    });
+
+    ws.addEventListener("error", () => {
+      finish(opened ? "closed" : "connect-failed");
+    });
+
+    ws.addEventListener("close", () => {
+      finish(opened ? "closed" : "connect-failed");
+    });
+  });
+}
+
 async function startDshWatcher() {
-  console.log(`[hub][dsh-watch] polling session/list every ${DSH_POLL_MS}ms`);
+  if (DSH_STREAM_ENABLED && typeof WebSocket === "function") {
+    console.log(`[${ts()}][hub][dsh-watch] using real-time WebSocket stream (/api/remote.mux) with polling fallback`);
+    let streamFailures = 0;
+    while (true) {
+      const reason = await watchDshViaStream(DSH_URL);
+      if (reason === "unsupported") {
+        console.log(`[${ts()}][hub][dsh-watch] stream unsupported by ${DSH_URL}; falling back to polling`);
+        break;
+      }
+      streamFailures = reason === "closed" ? 1 : streamFailures + 1;
+      console.log(`[${ts()}][hub][dsh-watch] stream disconnected (${reason}); re-detecting / reconnecting...`);
+      const redetected = await autoDetectDshUrl(DSH_URL);
+      if (redetected && redetected !== DSH_URL) {
+        console.log(`[${ts()}][hub][dsh-watch] DSH base changed (${DSH_URL} -> ${redetected})`);
+        DSH_URL = redetected;
+      }
+      const waitMs = Math.min(1000 * Math.pow(2, Math.min(streamFailures - 1, 4)), 15000);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+
+  console.log(`[${ts()}][hub][dsh-watch] polling session/list every ${DSH_POLL_MS}ms`);
   let consecutiveFailures = 0;
   let backoff = DSH_POLL_MS;
   let blindPolls = 0;
   while (true) {
     const items = await dshSessionList();
     if (items === null) {
-      // session/list failed. Usually this means the DSH base URL has gone
-      // stale (the GUI re-launched on a new random port). After a few
-      // consecutive failures, re-run auto-detect and, if a live port is found,
-      // repoint DSH_URL so the watcher recovers without a manual restart.
       consecutiveFailures++;
       if (consecutiveFailures >= Number(process.env.TASKHUB_REDETECT_AFTER_FAILS ?? 5)) {
         const redetected = await autoDetectDshUrl(DSH_URL);
         if (redetected && redetected !== DSH_URL) {
-          console.log(`[hub][dsh-watch] DSH base went stale (${DSH_URL}); re-detected ${redetected}`);
+          console.log(`[${ts()}][hub][dsh-watch] DSH base went stale (${DSH_URL}); re-detected ${redetected}`);
           DSH_URL = redetected;
         } else if (redetected) {
-          console.log(`[hub][dsh-watch] DSH base still ${DSH_URL} but unreachable; keeping`);
+          console.log(`[${ts()}][hub][dsh-watch] DSH base still ${DSH_URL} but unreachable; keeping`);
         } else {
-          console.log(`[hub][dsh-watch] no live DSH port found; will retry (fail #${consecutiveFailures}, backoff ${backoff}ms)`);
+          console.log(`[${ts()}][hub][dsh-watch] no live DSH port found; will retry (fail #${consecutiveFailures}, backoff ${backoff}ms)`);
         }
         consecutiveFailures = 0;
       }
-      // 指数退避，封顶 30s：避免 GUI 未起来时对一个死端口每秒狂刷日志/探测。
       backoff = Math.min(backoff * 2, 30000);
       await new Promise((r) => setTimeout(r, backoff));
       continue;
     }
-    // Successfully reached the DSH server — reset the failure counter and backoff.
     consecutiveFailures = 0;
     backoff = DSH_POLL_MS;
 
@@ -1311,22 +1658,16 @@ async function startDshWatcher() {
     const allIds = new Set(seen.keys());
 
     if (!bootstrapped) {
-      // First poll: record current state. Choices already waiting are marked
-      // seen so a restart does not re-popup them.
       for (const [id, it] of seen) {
         watchedRunning.set(id, it.running);
         rememberChoices(id, await pendingChoices(it));
       }
       bootstrapped = true;
-      console.log(`[hub][dsh-watch] baseline: ${seen.size} sessions (${[...seen.values()].filter((i) => i.running).length} running, ${notifiedChoices.size} open choices)`);
+      console.log(`[${ts()}][hub][dsh-watch] baseline: ${seen.size} sessions (${[...seen.values()].filter((i) => i.running).length} running, ${notifiedChoices.size} open choices)`);
       await new Promise((r) => setTimeout(r, DSH_POLL_MS));
       continue;
     }
 
-    // 瞎盯恢复：正在轮询的实例可能活着却不拥有任何进行中的 turn（见
-    // autoDetectDshUrl 的说明）——它的每条会话永远是 running:false，于是上面
-    // 「失败才重探」的逻辑永远不触发，弹框一个也不出。所以当「一台 running 都
-    // 没有」连续出现一段时间后，主动去别的实例找活会话，找到了就换过去。
     const runningNow = items.filter((it) => it.running === true).length;
     if (runningNow === 0) {
       blindPolls++;
@@ -1334,7 +1675,7 @@ async function startDshWatcher() {
         blindPolls = 0;
         const redetected = await autoDetectDshUrl(DSH_URL);
         if (redetected && redetected !== DSH_URL && (await dshRunningCount(redetected)) > 0) {
-          console.log(`[hub][dsh-watch] base ${DSH_URL} is alive but owns no live runs; switching to ${redetected}`);
+          console.log(`[${ts()}][hub][dsh-watch] base ${DSH_URL} is alive but owns no live runs; switching to ${redetected}`);
           DSH_URL = redetected;
         }
       }
@@ -1346,45 +1687,12 @@ async function startDshWatcher() {
       const wasRunning = watchedRunning.get(id) === true;
       const pending = await pendingChoices(it);
       if (WATCH_DSH) {
-        for (const q of pending) {
-          const key = choiceKey(id, q.callId);
-          if (notifiedChoices.has(key)) continue;
-          notifiedChoices.add(key);
-          console.log(`[hub][dsh-watch] session ${id} waiting on a choice`);
-          try {
-            const r = await handleReport({
-              source: "dsh",
-              title: "DeepSeek Harness 等你选择",
-              summary: formatChoiceSummary(q.questions),
-              sessionId: id,
-            });
-            console.log("[hub][dsh-watch] choice result:", JSON.stringify(r));
-          } catch (e) {
-            console.error("[hub][dsh-watch] choice error:", e);
-          }
-        }
+        for (const q of pending) dispatchDshChoice(id, q);
       }
       forgetSettledChoices(id, pending);
 
-      // A stop that is itself the open choice was just shown above.
       if (wasRunning && !it.running && pending.length === 0 && WATCH_DSH) {
-        console.log(`[hub][dsh-watch] session ${id} turn finished`);
-        try {
-          const answer = await fetchDshLastAnswer(id, it.throughSeq);
-          const summary =
-            answer && answer !== "(无文本回答)"
-              ? `【Agent 回答】\n${answer}\n\n—— 本轮已停住，等你判断。弹窗只展示内容，不用在这里选择。`
-              : `会话已停住，等你判断。弹窗只展示这一状态，不用在这里选择。`;
-          const r = await handleReport({
-            source: "dsh",
-            title: "DeepSeek Harness 等你判断",
-            summary,
-            sessionId: id,
-          });
-          console.log("[hub][dsh-watch] resume result:", JSON.stringify(r));
-        } catch (e) {
-          console.error("[hub][dsh-watch] resume error:", e);
-        }
+        dispatchDshTurnFinished(id, it.throughSeq);
       }
       watchedRunning.set(id, it.running);
     }
@@ -1392,6 +1700,8 @@ async function startDshWatcher() {
     for (const id of watchedRunning.keys()) {
       if (allIds.has(id)) continue;
       watchedRunning.delete(id);
+      watchedSeq.delete(id);
+      watchedQuestions.delete(id);
       legacyChoiceCache.delete(id);
       const prefix = `${id}:`;
       for (const key of notifiedChoices) if (key.startsWith(prefix)) notifiedChoices.delete(key);
@@ -1428,4 +1738,4 @@ if (runningAsMain()) server.listen(PORT, HOST, () => {
   }
 });
 
-export { handleReport, dialog, notify, resumeDsh, resumeClaude, resumeCopilot, findClaudePane, listTmuxPanes, fetchDshLastAnswer, clawhiveStateDir, clawhiveSessionList, clawhiveLastAnswer, parseAskArguments, formatChoiceSummary, pendingAsksFromEvents };
+export { handleReport, dialog, dialogHtml, renderMarkdown, inlineMd, escapeHtml, notify, dshRpcCall, resumeDsh, resumeClaude, resumeCopilot, findClaudePane, listTmuxPanes, fetchDshLastAnswer, clawhiveStateDir, clawhiveSessionList, clawhiveLastAnswer, parseAskArguments, formatChoiceSummary, pendingAsksFromEvents };
